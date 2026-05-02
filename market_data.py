@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Callable, Any, Iterator
 from dataclasses import dataclass, asdict
 import threading
 from collections import deque
-from contextlib import contextmanager
+import signal
 
 
 UTC = timezone.utc
@@ -44,6 +44,52 @@ class TickData:
         return utc_from_timestamp(self.timestamp)
 
 
+class OrderEnforcer:
+    def __init__(self, max_latency_ms: int = 1000):
+        self._max_latency_ms = max_latency_ms
+        self._last_timestamp = {}
+        self._lock = threading.Lock()
+
+    def check_order(self, symbol: str, timestamp: float) -> bool:
+        with self._lock:
+            last_ts = self._last_timestamp.get(symbol, 0)
+            if timestamp < last_ts:
+                latency_ms = (last_ts - timestamp) * 1000
+                if latency_ms > self._max_latency_ms:
+                    print(f"[WARN] Out-of-order tick rejected: {symbol}, "
+                          f"current={timestamp}, last={last_ts}, "
+                          f"latency={latency_ms:.1f}ms")
+                    return False
+            self._last_timestamp[symbol] = timestamp
+        return True
+
+
+class RateLimiter:
+    def __init__(self, max_messages: int = 1000, window_seconds: int = 1):
+        self._max_messages = max_messages
+        self._window_seconds = window_seconds
+        self._timestamps = deque(maxlen=max_messages)
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            now = get_utc_now()
+            while self._timestamps and self._timestamps[0] < now - self._window_seconds:
+                self._timestamps.popleft()
+            if len(self._timestamps) < self._max_messages:
+                self._timestamps.append(now)
+                return True
+            return False
+
+    def get_current_rate(self) -> float:
+        with self._lock:
+            if not self._timestamps:
+                return 0.0
+            now = get_utc_now()
+            valid = [t for t in self._timestamps if t >= now - self._window_seconds]
+            return len(valid) / self._window_seconds
+
+
 class StockSimulator:
     def __init__(self, symbol: str, base_price: float = 100.0, volatility: float = 0.02, trend: float = 0.0):
         self.symbol = symbol
@@ -53,38 +99,40 @@ class StockSimulator:
         self.trend = trend
         self.tick_count = 0
         self.last_update = get_utc_now()
+        self._lock = threading.Lock()
 
     def generate_tick(self) -> TickData:
-        now = get_utc_now()
-        time_delta = max(now - self.last_update, 0.001)
+        with self._lock:
+            now = get_utc_now()
+            time_delta = max(now - self.last_update, 0.001)
 
-        drift = self.trend * time_delta
-        random_change = random.gauss(0, self.volatility * time_delta)
-        price_change = drift + random_change
+            drift = self.trend * time_delta
+            random_change = random.gauss(0, self.volatility * time_delta)
+            price_change = drift + random_change
 
-        self.current_price = self.current_price * (1 + price_change)
-        self.current_price = max(0.01, self.current_price)
+            self.current_price = self.current_price * (1 + price_change)
+            self.current_price = max(0.01, self.current_price)
 
-        spread = self.current_price * 0.001
-        bid = self.current_price - spread / 2
-        ask = self.current_price + spread / 2
+            spread = self.current_price * 0.001
+            bid = self.current_price - spread / 2
+            ask = self.current_price + spread / 2
 
-        volume = random.randint(100, 10000)
+            volume = random.randint(100, 10000)
 
-        tick = TickData(
-            symbol=self.symbol,
-            timestamp=now,
-            price=self.current_price,
-            volume=volume,
-            bid=bid,
-            ask=ask,
-            tick_type="trade" if random.random() > 0.3 else "quote"
-        )
+            tick = TickData(
+                symbol=self.symbol,
+                timestamp=now,
+                price=self.current_price,
+                volume=volume,
+                bid=bid,
+                ask=ask,
+                tick_type="trade" if random.random() > 0.3 else "quote"
+            )
 
-        self.last_update = now
-        self.tick_count += 1
+            self.last_update = now
+            self.tick_count += 1
 
-        return tick
+            return tick
 
     def generate_historical_data(self, days: int = 30, interval: float = 60.0) -> List[TickData]:
         ticks = []
@@ -133,10 +181,10 @@ class StockSimulator:
             timestamp = start_time + (i * interval)
 
             random_change = random.gauss(0, self.volatility)
-            price_change = self.trend * interval + random_change
+            price_change = self.trend * interval + random_change * 0.001
 
             temp_price = temp_price * (1 + price_change)
-            temp_price = max(0.01, temp_price)
+            temp_price = max(0.01, min(temp_price, self.base_price * 100))
 
             spread = temp_price * 0.001
             bid = temp_price - spread / 2
@@ -159,22 +207,38 @@ class StockSimulator:
 
 
 class MarketDataFeed:
-    def __init__(self, symbols: List[str], update_interval: float = 1.0):
+    def __init__(
+        self,
+        symbols: List[str],
+        update_interval: float = 1.0,
+        max_queue_size: int = 10000,
+        enable_backpressure: bool = True,
+        max_tps: int = 1000
+    ):
         self.symbols = list(symbols)
         self.update_interval = update_interval
-        self.simulators: Dict[str, StockSimulator] = {}
+        self.max_queue_size = max_queue_size
+        self.enable_backpressure = enable_backpressure
+        self.max_tps = max_tps
+
+        self._simulators: Dict[str, StockSimulator] = {}
         self._callbacks: List[Callable[[TickData], None]] = []
+        self._tick_queue: deque = deque()
+        self._queue_semaphore = asyncio.Semaphore(max_queue_size)
+
         self.running = False
         self._task: Optional[asyncio.Task] = None
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._lock = threading.RLock()
+        self._order_enforcer = OrderEnforcer()
+        self._rate_limiter = RateLimiter(max_messages=max_tps, window_seconds=1)
 
         for symbol in self.symbols:
             base_price = random.uniform(10.0, 500.0)
             volatility = random.uniform(0.01, 0.05)
             trend = random.uniform(-0.001, 0.001)
-            self.simulators[symbol] = StockSimulator(
+            self._simulators[symbol] = StockSimulator(
                 symbol=symbol,
                 base_price=base_price,
                 volatility=volatility,
@@ -195,10 +259,20 @@ class MarketDataFeed:
         with self._lock:
             return list(self._callbacks)
 
+    @property
+    def queue_size(self) -> int:
+        return len(self._tick_queue)
+
     async def _async_run(self):
         self.running = True
+        target_next_time = get_utc_now()
+
         while self.running:
-            start_time = time.perf_counter()
+            start_time = get_utc_now()
+
+            if self.enable_backpressure and not self._rate_limiter.try_acquire():
+                await asyncio.sleep(0.001)
+                continue
 
             symbols_snapshot = list(self.symbols)
 
@@ -207,7 +281,15 @@ class MarketDataFeed:
                     break
 
                 try:
-                    tick = self.simulators[symbol].generate_tick()
+                    tick = self._simulators[symbol].generate_tick()
+
+                    if not self._order_enforcer.check_order(symbol, tick.timestamp):
+                        continue
+
+                    if self.enable_backpressure:
+                        await self._queue_semaphore.acquire()
+
+                    self._tick_queue.append(tick)
 
                     callbacks_snapshot = self.callbacks
                     for callback in callbacks_snapshot:
@@ -219,9 +301,17 @@ class MarketDataFeed:
                 except Exception as e:
                     print(f"Error generating tick for {symbol}: {e}")
 
-            elapsed = time.perf_counter() - start_time
-            if elapsed < self.update_interval:
-                await asyncio.sleep(self.update_interval - elapsed)
+            if self._tick_queue:
+                while self._tick_queue:
+                    tick = self._tick_queue.popleft()
+                    if self.enable_backpressure:
+                        self._queue_semaphore.release()
+
+            target_next_time += self.update_interval
+            elapsed = get_utc_now() - start_time
+            sleep_time = max(0.0, target_next_time - get_utc_now())
+            if sleep_time > 0:
+                await asyncio.sleep(sleep_time)
 
     def _thread_run(self):
         self._loop = asyncio.new_event_loop()
@@ -249,21 +339,60 @@ class MarketDataFeed:
 
     def get_current_price(self, symbol: str) -> Optional[float]:
         with self._lock:
-            if symbol in self.simulators:
-                return self.simulators[symbol].current_price
+            if symbol in self._simulators:
+                return self._simulators[symbol].current_price
         return None
 
     def get_historical_data(self, symbol: str, days: int = 30, interval: float = 60.0) -> List[TickData]:
         with self._lock:
-            if symbol in self.simulators:
-                return self.simulators[symbol].generate_historical_data(days, interval)
+            if symbol in self._simulators:
+                return self._simulators[symbol].generate_historical_data(days, interval)
         return []
 
     def get_historical_data_gen(self, symbol: str, days: int = 30, interval: float = 60.0) -> Iterator[TickData]:
         with self._lock:
-            if symbol in self.simulators:
-                return self.simulators[symbol].generate_historical_data_gen(days, interval)
+            if symbol in self._simulators:
+                return self._simulators[symbol].generate_historical_data_gen(days, interval)
         return iter([])
+
+
+class GracefulShutdown:
+    def __init__(self):
+        self._shutdown_event = threading.Event()
+        self._registered_handlers: List[Callable[[], None]] = []
+        self._lock = threading.Lock()
+        self._register_signals()
+
+    def _register_signals(self):
+        try:
+            signal.signal(signal.SIGINT, self._handle_signal)
+            signal.signal(signal.SIGTERM, self._handle_signal)
+        except Exception:
+            pass
+
+    def _handle_signal(self, signum, frame):
+        print(f"\nReceived signal {signum}, initiating graceful shutdown...")
+        self.initiate_shutdown()
+
+    def register_shutdown_handler(self, handler: Callable[[], None]):
+        with self._lock:
+            self._registered_handlers.append(handler)
+
+    def initiate_shutdown(self):
+        self._shutdown_event.set()
+        with self._lock:
+            for handler in self._registered_handlers:
+                try:
+                    handler()
+                except Exception as e:
+                    print(f"Error in shutdown handler: {e}")
+
+    def wait_for_shutdown(self, timeout: Optional[float] = None):
+        return self._shutdown_event.wait(timeout)
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutdown_event.is_set()
 
 
 class WebSocketMarketServer:
@@ -275,6 +404,8 @@ class WebSocketMarketServer:
         self.running = False
         self._server = None
         self._lock = threading.Lock()
+        self._shutdown = GracefulShutdown()
+        self._shutdown.register_shutdown_handler(self.stop)
 
     async def _handle_client(self, websocket):
         with self._lock:
@@ -331,7 +462,8 @@ class WebSocketMarketClient:
         uri: str = "ws://localhost:8765",
         max_reconnect_attempts: int = 10,
         reconnect_delay: float = 1.0,
-        max_reconnect_delay: float = 60.0
+        max_reconnect_delay: float = 60.0,
+        max_queue_size: int = 10000
     ):
         self.uri = uri
         self.callbacks: List[Callable[[TickData], None]] = []
@@ -345,6 +477,8 @@ class WebSocketMarketClient:
         self._current_delay = reconnect_delay
         self._lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._order_enforcer = OrderEnforcer()
+        self._queue = deque(maxlen=max_queue_size)
 
     def add_callback(self, callback: Callable[[TickData], None]):
         with self._lock:
@@ -405,6 +539,11 @@ class WebSocketMarketClient:
                 message = await asyncio.wait_for(self._ws.recv(), timeout=30.0)
                 data = json.loads(message)
                 tick = TickData.from_dict(data)
+
+                if not self._order_enforcer.check_order(tick.symbol, tick.timestamp):
+                    continue
+
+                self._queue.append(tick)
 
                 callbacks = self.callbacks_snapshot
                 for callback in callbacks:
