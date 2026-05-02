@@ -9,10 +9,11 @@ from dataclasses import dataclass, asdict
 import pandas as pd
 import numpy as np
 import threading
+import signal
 
 from indicators import IndicatorEngine
 from alerts import AlertManager, SignalDetector, Alert, AlertType, AlertSeverity
-from market_data import TickData, StockSimulator
+from market_data import TickData, StockSimulator, OrderEnforcer, RateLimiter
 from storage import StorageEngine, CSVStorage
 
 
@@ -256,42 +257,46 @@ class BacktestEngine:
         self.position_size = position_size
         self.storage = storage or CSVStorage()
 
-        self.current_capital = initial_capital
-        self.positions: Dict[str, Position] = {}
-        self.trades: List[Trade] = []
-        self.trade_count = 0
-        self.equity_curve: List[Dict] = []
+        self._current_capital = initial_capital
+        self._positions: Dict[str, Position] = {}
+        self._trades: List[Trade] = []
+        self._trade_count = 0
+        self._equity_curve: List[Dict] = []
         self._equity_curve_max_size = 5000
 
-        self.alert_manager = AlertManager(cooldown_seconds=0, enable_content_dedup=False)
-        self.signal_detector = SignalDetector(self.alert_manager)
+        self._alert_manager = AlertManager(cooldown_seconds=0, enable_content_dedup=False)
+        self._signal_detector = SignalDetector(self._alert_manager)
 
-        self.indicator_engines: Dict[str, IndicatorEngine] = {}
-        self.prev_indicator_data: Dict[str, Optional[Dict]] = {}
+        self._indicator_engines: Dict[str, IndicatorEngine] = {}
+        self._prev_indicator_data: Dict[str, Optional[Dict]] = {}
         self._lock = threading.Lock()
+        self._running = True
+        self._shutdown_event = threading.Event()
 
     def _get_indicator_engine(self, symbol: str) -> IndicatorEngine:
         with self._lock:
-            if symbol not in self.indicator_engines:
-                self.indicator_engines[symbol] = IndicatorEngine()
-                self.prev_indicator_data[symbol] = None
-            return self.indicator_engines[symbol]
+            if symbol not in self._indicator_engines:
+                self._indicator_engines[symbol] = IndicatorEngine()
+                self._prev_indicator_data[symbol] = None
+            return self._indicator_engines[symbol]
 
     def _reset_state(self):
         with self._lock:
-            self.current_capital = self.initial_capital
-            self.positions.clear()
-            self.trades.clear()
-            self.equity_curve.clear()
-            self.trade_count = 0
-            self.indicator_engines.clear()
-            self.prev_indicator_data.clear()
+            self._current_capital = self.initial_capital
+            self._positions.clear()
+            self._trades.clear()
+            self._equity_curve.clear()
+            self._trade_count = 0
+            self._indicator_engines.clear()
+            self._prev_indicator_data.clear()
+            self._running = True
+            self._shutdown_event.clear()
 
     def _record_equity(self, timestamp: float, price_data: Dict[str, float]):
-        total_value = self.current_capital
+        total_value = self._current_capital
 
         with self._lock:
-            for symbol, position in list(self.positions.items()):
+            for symbol, position in list(self._positions.items()):
                 if symbol in price_data:
                     position.current_price = price_data[symbol]
                     position.unrealized_pnl = (position.current_price - position.entry_price) * position.quantity
@@ -300,16 +305,16 @@ class BacktestEngine:
             equity_record = {
                 "timestamp": timestamp,
                 "datetime": utc_from_timestamp(timestamp).isoformat(),
-                "cash": self.current_capital,
+                "cash": self._current_capital,
                 "equity": total_value,
-                "positions": {s: p.to_dict() for s, p in self.positions.items()}
+                "positions": {s: p.to_dict() for s, p in self._positions.items()}
             }
 
-            if len(self.equity_curve) >= self._equity_curve_max_size:
-                step = len(self.equity_curve) // self._equity_curve_max_size
-                self.equity_curve = self.equity_curve[::step][:self._equity_curve_max_size]
+            if len(self._equity_curve) >= self._equity_curve_max_size:
+                step = len(self._equity_curve) // self._equity_curve_max_size
+                self._equity_curve = self._equity_curve[::step][:self._equity_curve_max_size]
 
-            self.equity_curve.append(equity_record)
+            self._equity_curve.append(equity_record)
 
     def _execute_trade(
         self,
@@ -321,7 +326,7 @@ class BacktestEngine:
     ) -> Optional[Trade]:
         with self._lock:
             if action == "BUY":
-                max_quantity = (self.current_capital / price) * self.position_size
+                max_quantity = (self._current_capital / price) * self.position_size
                 quantity = max_quantity
 
                 if quantity <= 0:
@@ -331,17 +336,17 @@ class BacktestEngine:
                 commission = cost * self.commission_rate
                 total_cost = cost + commission
 
-                if total_cost > self.current_capital:
-                    quantity = (self.current_capital * 0.99) / price
+                if total_cost > self._current_capital:
+                    quantity = (self._current_capital * 0.99) / price
                     cost = quantity * price
                     commission = cost * self.commission_rate
                     total_cost = cost + commission
 
-                self.current_capital -= total_cost
+                self._current_capital -= total_cost
 
-                self.trade_count += 1
+                self._trade_count += 1
                 trade = Trade(
-                    trade_id=f"trade_{self.trade_count}_{int(timestamp*1000)}",
+                    trade_id=f"trade_{self._trade_count}_{int(timestamp*1000)}",
                     symbol=symbol,
                     timestamp=timestamp,
                     action="BUY",
@@ -352,8 +357,8 @@ class BacktestEngine:
                     metadata={}
                 )
 
-                if symbol in self.positions:
-                    pos = self.positions[symbol]
+                if symbol in self._positions:
+                    pos = self._positions[symbol]
                     total_quantity = pos.quantity + quantity
                     avg_price = (pos.entry_price * pos.quantity + price * quantity) / total_quantity
                     pos.entry_price = avg_price
@@ -361,7 +366,7 @@ class BacktestEngine:
                     pos.realized_pnl += pos.unrealized_pnl
                     pos.unrealized_pnl = 0
                 else:
-                    self.positions[symbol] = Position(
+                    self._positions[symbol] = Position(
                         symbol=symbol,
                         entry_timestamp=timestamp,
                         entry_price=price,
@@ -371,14 +376,14 @@ class BacktestEngine:
                         realized_pnl=0
                     )
 
-                self.trades.append(trade)
+                self._trades.append(trade)
                 return trade
 
             elif action == "SELL":
-                if symbol not in self.positions:
+                if symbol not in self._positions:
                     return None
 
-                position = self.positions[symbol]
+                position = self._positions[symbol]
                 quantity = position.quantity
 
                 revenue = quantity * price
@@ -389,11 +394,11 @@ class BacktestEngine:
                 position.realized_pnl += pnl
                 position.unrealized_pnl = 0
 
-                self.current_capital += net_revenue
+                self._current_capital += net_revenue
 
-                self.trade_count += 1
+                self._trade_count += 1
                 trade = Trade(
-                    trade_id=f"trade_{self.trade_count}_{int(timestamp*1000)}",
+                    trade_id=f"trade_{self._trade_count}_{int(timestamp*1000)}",
                     symbol=symbol,
                     timestamp=timestamp,
                     action="SELL",
@@ -404,8 +409,8 @@ class BacktestEngine:
                     metadata={"pnl": pnl, "entry_price": position.entry_price}
                 )
 
-                self.trades.append(trade)
-                del self.positions[symbol]
+                self._trades.append(trade)
+                del self._positions[symbol]
 
                 return trade
 
@@ -420,22 +425,25 @@ class BacktestEngine:
         total_ticks: int,
         store_data: bool = True
     ) -> bool:
+        if not self._running:
+            return False
+
         indicator_data = indicator_engine.update(tick.price)
 
         indicator_data["sma_crossover"] = indicator_engine.detect_sma_crossover()
         indicator_data["ema_crossover"] = indicator_engine.detect_ema_crossover()
 
         with self._lock:
-            prev_data = self.prev_indicator_data.get(tick.symbol)
+            prev_data = self._prev_indicator_data.get(tick.symbol)
 
-        self.signal_detector.check_all_signals(
+        self._signal_detector.check_all_signals(
             symbol=tick.symbol,
             indicator_data=indicator_data,
             prev_indicator_data=prev_data if prev_data is not None else None
         )
 
         with self._lock:
-            self.prev_indicator_data[tick.symbol] = dict(indicator_data)
+            self._prev_indicator_data[tick.symbol] = dict(indicator_data)
 
         if store_data and self.storage:
             try:
@@ -450,14 +458,18 @@ class BacktestEngine:
             print(f"[{tick_index+1}/{total_ticks}] {utc_from_timestamp(tick.timestamp)} "
                   f"- {signal} signal at ${tick.price:.2f}")
 
-            if signal == "BUY" and tick.symbol not in self.positions:
+            if signal == "BUY" and tick.symbol not in self._positions:
                 self._execute_trade(tick.symbol, "BUY", tick.price, tick.timestamp, strategy.name())
-            elif signal == "SELL" and tick.symbol in self.positions:
+            elif signal == "SELL" and tick.symbol in self._positions:
                 self._execute_trade(tick.symbol, "SELL", tick.price, tick.timestamp, strategy.name())
 
         self._record_equity(tick.timestamp, {tick.symbol: tick.price})
 
         return True
+
+    def stop(self):
+        self._running = False
+        self._shutdown_event.set()
 
     def run_iter(
         self,
@@ -476,6 +488,9 @@ class BacktestEngine:
         start_perf = time.perf_counter()
 
         for tick in data_iterator:
+            if not self._running:
+                break
+
             if first_tick is None:
                 first_tick = tick
             last_tick = tick
@@ -498,7 +513,7 @@ class BacktestEngine:
         if first_tick is None:
             raise ValueError("No data in iterator")
 
-        if symbol in self.positions and last_tick:
+        if symbol in self._positions and last_tick:
             self._execute_trade(symbol, "SELL", last_tick.price, last_tick.timestamp, "Close_Position")
             self._record_equity(last_tick.timestamp, {symbol: last_tick.price})
 
@@ -550,6 +565,9 @@ class BacktestEngine:
         start_perf = time.time()
 
         for i, tick in enumerate(historical_data):
+            if not self._running:
+                break
+
             self._process_tick(
                 tick=tick,
                 indicator_engine=indicator_engine,
@@ -564,7 +582,7 @@ class BacktestEngine:
                 rate = (i + 1) / elapsed
                 print(f"  Progress: {i+1}/{total_ticks} ticks ({rate:.0f} ticks/sec)")
 
-        if symbol in self.positions and historical_data:
+        if symbol in self._positions and historical_data:
             last_tick = historical_data[-1]
             self._execute_trade(symbol, "SELL", last_tick.price, last_tick.timestamp, "Close_Position")
             self._record_equity(last_tick.timestamp, {symbol: last_tick.price})
@@ -594,13 +612,13 @@ class BacktestEngine:
         tick_rate = total_ticks / perf_time if perf_time > 0 else 0
         avg_latency_ms = (perf_time / total_ticks) * 1000 if total_ticks > 0 else 0
 
-        final_equity = self.current_capital
-        for pos in self.positions.values():
+        final_equity = self._current_capital
+        for pos in self._positions.values():
             final_equity += pos.unrealized_pnl
 
         strategy_return = (final_equity - self.initial_capital) / self.initial_capital if self.initial_capital != 0 else 0
 
-        sell_trades = [t for t in self.trades if t.action == "SELL"]
+        sell_trades = [t for t in self._trades if t.action == "SELL"]
         winning_trades = sum(1 for t in sell_trades if t.metadata.get("pnl", 0) > 0)
         losing_trades = sum(1 for t in sell_trades if t.metadata.get("pnl", 0) <= 0)
         total_trades = len(sell_trades)
@@ -608,12 +626,12 @@ class BacktestEngine:
         win_rate = winning_trades / total_trades if total_trades > 0 else 0
 
         total_pnl = sum(t.metadata.get("pnl", 0) for t in sell_trades)
-        total_commission = sum(t.commission for t in self.trades)
+        total_commission = sum(t.commission for t in self._trades)
 
         max_drawdown = self._calculate_max_drawdown()
         sharpe_ratio = self._calculate_sharpe_ratio()
 
-        alerts = self.alert_manager.get_alert_history(symbol=symbol)
+        alerts = self._alert_manager.get_alert_history(symbol=symbol)
 
         result = BacktestResult(
             symbol=symbol,
@@ -631,9 +649,9 @@ class BacktestEngine:
             sharpe_ratio=sharpe_ratio,
             total_pnl=total_pnl,
             total_commission=total_commission,
-            trades=list(self.trades),
+            trades=list(self._trades),
             alerts=alerts,
-            equity_curve=list(self.equity_curve)
+            equity_curve=list(self._equity_curve)
         )
 
         print(f"\n{'='*60}")
@@ -664,10 +682,10 @@ class BacktestEngine:
         return result
 
     def _calculate_max_drawdown(self) -> float:
-        if not self.equity_curve:
+        if not self._equity_curve:
             return 0.0
 
-        equity_values = [e["equity"] for e in self.equity_curve]
+        equity_values = [e["equity"] for e in self._equity_curve]
         if not equity_values:
             return 0.0
 
@@ -685,10 +703,10 @@ class BacktestEngine:
         return max_dd
 
     def _calculate_sharpe_ratio(self, risk_free_rate: float = 0.0, periods_per_year: float = 252.0) -> float:
-        if len(self.equity_curve) < 2:
+        if len(self._equity_curve) < 2:
             return 0.0
 
-        equity_values = [e["equity"] for e in self.equity_curve]
+        equity_values = [e["equity"] for e in self._equity_curve]
         returns = []
 
         for i in range(1, len(equity_values)):
@@ -759,3 +777,36 @@ class BacktestEngine:
         print(f"  - Trades: {trades_file}")
         print(f"  - Equity Curve: {equity_file}")
         print(f"  - Alerts: {alerts_file}")
+
+
+class LiveTradingEngine(BacktestEngine):
+    def __init__(
+        self,
+        initial_capital: float = 100000.0,
+        commission_rate: float = 0.001,
+        position_size: float = 1.0,
+        storage: Optional[StorageEngine] = None
+    ):
+        super().__init__(initial_capital, commission_rate, position_size, storage)
+        self._order_enforcer = OrderEnforcer()
+        self._rate_limiter = RateLimiter(max_messages=1000, window_seconds=1)
+
+    def _process_tick(
+        self,
+        tick: TickData,
+        indicator_engine: IndicatorEngine,
+        strategy: Strategy,
+        tick_index: int = 0,
+        total_ticks: int = 0,
+        store_data: bool = True
+    ) -> bool:
+        if not self._running:
+            return False
+
+        if not self._order_enforcer.check_order(tick.symbol, tick.timestamp):
+            return False
+
+        if not self._rate_limiter.try_acquire():
+            return False
+
+        return super()._process_tick(tick, indicator_engine, strategy, tick_index, total_ticks, store_data)
